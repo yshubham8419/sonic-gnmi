@@ -489,7 +489,7 @@ func TestDPUProxyUnaryInterceptor_ConcurrentMultiDPU(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const numDPUs = 16
+	const numDPUs = 32
 	stateData := make(map[string]map[string]string, numDPUs)
 	configData := make(map[string]map[string]string, numDPUs)
 	for i := 0; i < numDPUs; i++ {
@@ -537,36 +537,33 @@ func TestDPUProxyUnaryInterceptor_ConcurrentMultiDPU(t *testing.T) {
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 
-	// Continuously forward to DPU0 (reads p.connPorts["0"]).
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				if _, err := unary(ctxForDPU(0), &system.TimeRequest{}, info, noopHandler); err != nil {
-					t.Errorf("DPU0 forward failed: %v", err)
+	// Launch multiple concurrent readers continuously forwarding to DPU0 (reads p.connPorts["0"] at line 531).
+	for r := 0; r < 8; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
 					return
+				default:
+					if _, err := unary(ctxForDPU(0), &system.TimeRequest{}, info, noopHandler); err != nil {
+						t.Errorf("DPU0 forward failed: %v", err)
+						return
+					}
 				}
 			}
-		}
-	}()
-
-	// Concurrently connect to DPU1..DPU15 (writes p.connPorts[i]).
-	var writers sync.WaitGroup
-	for i := 1; i < numDPUs; i++ {
-		writers.Add(1)
-		go func(idx int) {
-			defer writers.Done()
-			if _, err := unary(ctxForDPU(idx), &system.TimeRequest{}, info, noopHandler); err != nil {
-				t.Errorf("DPU%d forward failed: %v", idx, err)
-			}
-		}(i)
+		}()
 	}
 
-	writers.Wait()
+	// Sequentially connect new DPUs (DPU1..DPU31) so writers don't starve readers on RWMutex,
+	// allowing in-flight readers at line 531 to overlap with p.connPorts[i] = port at line 235.
+	for i := 1; i < numDPUs; i++ {
+		if _, err := unary(ctxForDPU(i), &system.TimeRequest{}, info, noopHandler); err != nil {
+			t.Errorf("DPU%d forward failed: %v", i, err)
+		}
+	}
+
 	close(stop)
 	wg.Wait()
 }
