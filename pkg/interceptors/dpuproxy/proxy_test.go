@@ -3,7 +3,9 @@ package dpuproxy
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
+	"sync"
 	"testing"
 
 	system "github.com/openconfig/gnoi/system"
@@ -461,4 +463,110 @@ func TestAllForwardToDPUMethodsHaveHandlers(t *testing.T) {
 				m.FullMethod, m.Description)
 		}
 	}
+}
+
+func TestDPUProxyUnaryInterceptor_ConcurrentMultiDPU(t *testing.T) {
+	certificate, err := testcert.NewCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		ClientAuth:   tls.RequestClientCert,
+		MinVersion:   tls.VersionTLS12,
+	})))
+	system.RegisterSystemServer(server, &testSystemServer{})
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const numDPUs = 16
+	stateData := make(map[string]map[string]string, numDPUs)
+	configData := make(map[string]map[string]string, numDPUs)
+	for i := 0; i < numDPUs; i++ {
+		stateData[fmt.Sprintf("CHASSIS_MIDPLANE_TABLE|DPU%d", i)] = map[string]string{
+			"ip_address": host,
+			"access":     "True",
+		}
+		configData[fmt.Sprintf("DPU|dpu%d", i)] = map[string]string{
+			"gnmi_port": port,
+		}
+	}
+
+	resolver := NewDPUResolver(
+		&mockRedisClient{data: stateData},
+		&mockRedisClient{data: configData},
+	)
+	proxy := NewDPUProxy(resolver)
+	t.Cleanup(func() {
+		proxy.connMu.Lock()
+		for _, c := range proxy.conns {
+			_ = c.Close()
+		}
+		proxy.connMu.Unlock()
+	})
+
+	unary := proxy.UnaryInterceptor()
+	info := &grpc.UnaryServerInfo{FullMethod: "/gnoi.system.System/Time"}
+	noopHandler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return nil, status.Error(codes.Internal, "should have been forwarded")
+	}
+
+	ctxForDPU := func(idx int) context.Context {
+		md := metadata.New(map[string]string{
+			MetadataKeyTargetType:  "dpu",
+			MetadataKeyTargetIndex: fmt.Sprintf("%d", idx),
+		})
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+
+	// Warm DPU0 so subsequent DPU0 calls hit the fast cached path and read connPorts.
+	if _, err := unary(ctxForDPU(0), &system.TimeRequest{}, info, noopHandler); err != nil {
+		t.Fatalf("warm-up DPU0 call failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// Continuously forward to DPU0 (reads p.connPorts["0"]).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if _, err := unary(ctxForDPU(0), &system.TimeRequest{}, info, noopHandler); err != nil {
+					t.Errorf("DPU0 forward failed: %v", err)
+					return
+				}
+			}
+		}
+	}()
+
+	// Concurrently connect to DPU1..DPU15 (writes p.connPorts[i]).
+	var writers sync.WaitGroup
+	for i := 1; i < numDPUs; i++ {
+		writers.Add(1)
+		go func(idx int) {
+			defer writers.Done()
+			if _, err := unary(ctxForDPU(idx), &system.TimeRequest{}, info, noopHandler); err != nil {
+				t.Errorf("DPU%d forward failed: %v", idx, err)
+			}
+		}(i)
+	}
+
+	writers.Wait()
+	close(stop)
+	wg.Wait()
 }
