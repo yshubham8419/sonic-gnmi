@@ -50,12 +50,12 @@ func NewServerChain() (*ServerChain, error) {
 			firstErr = err
 		}
 
-		// TODO: Add DPU proxy connection cleanup when implemented
-		// if dpuProxy != nil {
-		//     if err := dpuProxy.Close(); err != nil && firstErr == nil {
-		//         firstErr = err
-		//     }
-		// }
+		// Close cached DPU proxy gRPC connections
+		if dpuProxy != nil {
+			if err := dpuProxy.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
 
 		return firstErr
 	}

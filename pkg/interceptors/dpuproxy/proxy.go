@@ -14,6 +14,7 @@ import (
 	system "github.com/openconfig/gnoi/system"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
@@ -115,15 +116,7 @@ type DPUProxy struct {
 	connMu    sync.RWMutex
 	conns     map[string]*grpc.ClientConn // key: DPU index (e.g., "0", "1")
 	connPorts map[string]string           // key: DPU index, value: successful port
-
-	// TODO (Future Phase): Add connection health monitoring
-	// - Periodic health checks using grpc.ConnectivityState
-	// - Recreate connections in TRANSIENT_FAILURE state
-	// - Metrics for connection state transitions
-
-	// TODO (Future Phase): Add graceful shutdown
-	// - Implement Close() method to drain and close all connections
-	// - Register with service lifecycle hooks
+	connIPs   map[string]string           // key: DPU index, value: cached DPU IP address
 }
 
 // NewDPUProxy creates a new DPU proxy interceptor with the given resolver.
@@ -133,7 +126,53 @@ func NewDPUProxy(resolver *DPUResolver) *DPUProxy {
 		resolver:  resolver,
 		conns:     make(map[string]*grpc.ClientConn),
 		connPorts: make(map[string]string),
+		connIPs:   make(map[string]string),
 	}
+}
+
+// Close closes all cached DPU gRPC connections and clears the connection pool.
+// It is safe to call multiple times.
+func (p *DPUProxy) Close() error {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+
+	var firstErr error
+	for dpuIndex, conn := range p.conns {
+		if conn != nil {
+			if err := conn.Close(); err != nil {
+				glog.Warningf("[DPUProxy] Error closing connection to DPU%s: %v", dpuIndex, err)
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		delete(p.conns, dpuIndex)
+		delete(p.connPorts, dpuIndex)
+		delete(p.connIPs, dpuIndex)
+	}
+	return firstErr
+}
+
+// getCachedPort returns the cached gNMI port for the given DPU index safely.
+func (p *DPUProxy) getCachedPort(dpuIndex string) string {
+	p.connMu.RLock()
+	port := p.connPorts[dpuIndex]
+	p.connMu.RUnlock()
+	return port
+}
+
+// isConnectionReusable reports whether a cached connection can still be used
+// for ipAddress. Connections in Shutdown or TransientFailure state, or cached
+// for a different IP address, are evicted and redialed.
+func isConnectionReusable(conn *grpc.ClientConn, cachedIP, ipAddress string) bool {
+	if conn == nil {
+		return false
+	}
+	if cachedIP != "" && cachedIP != ipAddress {
+		return false
+	}
+	state := conn.GetState()
+	return state != connectivity.Shutdown && state != connectivity.TransientFailure
 }
 
 // GetDPUConnection resolves DPU info and returns a cached gRPC connection to the DPU.
@@ -164,28 +203,43 @@ func (p *DPUProxy) getForwardingMode(method string) (ForwardingMode, bool) {
 }
 
 // getConnection retrieves or creates a gRPC connection to the specified DPU.
-// Connections are cached and reused. Uses keepalive settings for long-lived connections.
+// Connections are cached and reused while healthy and targeting the same IP.
+// Uses keepalive settings for long-lived connections.
 func (p *DPUProxy) getConnection(ctx context.Context, dpuIndex, ipAddress string, portsToTry []string) (*grpc.ClientConn, error) {
-	// Check if we already have a connection
+	// Check if we already have a reusable connection
 	p.connMu.RLock()
-	if conn, ok := p.conns[dpuIndex]; ok {
+	if conn, ok := p.conns[dpuIndex]; ok && isConnectionReusable(conn, p.connIPs[dpuIndex], ipAddress) {
 		p.connMu.RUnlock()
 		return conn, nil
 	}
 	p.connMu.RUnlock()
 
-	// Need to create a new connection
+	// Need to create a new connection (or evict a stale one)
 	p.connMu.Lock()
 	defer p.connMu.Unlock()
 
 	// Double-check after acquiring write lock (another goroutine might have created it)
 	if conn, ok := p.conns[dpuIndex]; ok {
-		return conn, nil
+		if isConnectionReusable(conn, p.connIPs[dpuIndex], ipAddress) {
+			return conn, nil
+		}
+		glog.Infof("[DPUProxy] Evicting stale connection to DPU%s (cachedIP=%s, newIP=%s)",
+			dpuIndex, p.connIPs[dpuIndex], ipAddress)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		delete(p.conns, dpuIndex)
+		delete(p.connPorts, dpuIndex)
+		delete(p.connIPs, dpuIndex)
 	}
 
 	// Try multiple ports to find the working gNMI service
 	var lastErr error
 	for i, port := range portsToTry {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("context canceled while connecting to DPU%s: %w", dpuIndex, err)
+		}
+
 		target := fmt.Sprintf("%s:%s", ipAddress, port)
 		glog.Infof("[DPUProxy] Trying to connect to DPU%s at %s (attempt %d/%d)", dpuIndex, target, i+1, len(portsToTry))
 
@@ -218,21 +272,26 @@ func (p *DPUProxy) getConnection(ctx context.Context, dpuIndex, ipAddress string
 			continue
 		}
 
-		// Test the connection with a simple health check RPC
-		// Use a short timeout for the connectivity test
-		testCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
+		// Test the connection with a simple health check RPC derived from the caller's context.
+		testCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 
 		// Try a simple gNOI System.Time RPC as a connectivity test
 		systemClient := system.NewSystemClient(conn)
 		_, err = systemClient.Time(testCtx, &system.TimeRequest{})
+		cancel()
 
-		// If the RPC succeeds OR fails with a known gRPC error (not network error),
-		// we consider the connection working. Network errors indicate unreachable target.
-		if err == nil || status.Code(err) != codes.Unavailable {
-			// Cache the successful connection and port for reuse
+		if ctx.Err() != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("context canceled while connecting to DPU%s: %w", dpuIndex, ctx.Err())
+		}
+
+		// If the RPC succeeds OR fails with an application-level gRPC error (not unavailable/timeout),
+		// we consider the connection working.
+		if err == nil || (status.Code(err) != codes.Unavailable && status.Code(err) != codes.DeadlineExceeded) {
+			// Cache the successful connection, port, and IP for reuse
 			p.conns[dpuIndex] = conn
 			p.connPorts[dpuIndex] = port
+			p.connIPs[dpuIndex] = ipAddress
 			glog.Infof("[DPUProxy] Successfully verified connectivity to DPU%s at %s", dpuIndex, target)
 			return conn, nil
 		}
@@ -528,7 +587,7 @@ func (p *DPUProxy) UnaryInterceptor() grpc.UnaryServerInterceptor {
 					}
 
 					// Forward the request to DPU based on method
-					actualPort := p.connPorts[dpuInfo.Index]
+					actualPort := p.getCachedPort(dpuInfo.Index)
 					glog.Infof("[DPUProxy] Forwarding %s to DPU%s at %s:%s",
 						info.FullMethod, dpuInfo.Index, dpuInfo.IPAddress, actualPort)
 
@@ -624,7 +683,7 @@ func (p *DPUProxy) StreamInterceptor() grpc.StreamServerInterceptor {
 					}
 
 					// Forward the stream to DPU
-					actualPort := p.connPorts[dpuInfo.Index]
+					actualPort := p.getCachedPort(dpuInfo.Index)
 					glog.Infof("[DPUProxy] Forwarding stream %s to DPU%s at %s:%s",
 						info.FullMethod, dpuInfo.Index, dpuInfo.IPAddress, actualPort)
 

@@ -11,6 +11,7 @@ import (
 	system "github.com/openconfig/gnoi/system"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -365,9 +366,12 @@ func TestDPUProxy_getConnection_CachedConnection(t *testing.T) {
 		return globalMockConn, nil
 	})
 
-	// Mock the Close method to do nothing
+	// Mock the Close and GetState methods for the dummy connection
 	patches.ApplyMethod(&grpc.ClientConn{}, "Close", func(conn *grpc.ClientConn) error {
 		return nil
+	})
+	patches.ApplyMethod(&grpc.ClientConn{}, "GetState", func(conn *grpc.ClientConn) connectivity.State {
+		return connectivity.Ready
 	})
 
 	// Mock system.NewSystemClient to return successful response
@@ -433,9 +437,12 @@ func TestDPUProxy_getConnection_FirstPortFailsSecondSucceeds(t *testing.T) {
 		return globalMockConn, nil
 	})
 
-	// Mock the Close method to do nothing
+	// Mock the Close and GetState methods for the dummy connection
 	patches.ApplyMethod(&grpc.ClientConn{}, "Close", func(conn *grpc.ClientConn) error {
 		return nil
+	})
+	patches.ApplyMethod(&grpc.ClientConn{}, "GetState", func(conn *grpc.ClientConn) connectivity.State {
+		return connectivity.Ready
 	})
 
 	// Mock system.NewSystemClient - first call fails, second succeeds
@@ -475,9 +482,12 @@ func TestDPUProxy_getConnection_HealthCheckFails(t *testing.T) {
 		return globalMockConn, nil
 	})
 
-	// Mock the Close method to do nothing
+	// Mock the Close and GetState methods for the dummy connection
 	patches.ApplyMethod(&grpc.ClientConn{}, "Close", func(conn *grpc.ClientConn) error {
 		return nil
+	})
+	patches.ApplyMethod(&grpc.ClientConn{}, "GetState", func(conn *grpc.ClientConn) connectivity.State {
+		return connectivity.Ready
 	})
 
 	// Mock system.NewSystemClient to always return unavailable
